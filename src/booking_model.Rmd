@@ -1,0 +1,499 @@
+---
+title: "Booking Model: High Occupancy Prediction"
+author: "Diego de Mazarredo Martin"
+date: "2025-12-07"
+output: pdf_document
+---
+
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE)
+
+library(data.table)
+library(Matrix)
+library(gamlr)    # logistic lasso
+library(pROC)     # ROC & AUC
+set.seed(480)
+
+```
+
+## 1. Goal and Data
+
+In this section we construct a booking model that predicts whether an Airbnb listing has high occupancy (our binary target). We compare two models:
+
+1. Standard Logistic Regression (moderate number of predictors).
+
+2. Logistic LASSO with many predictors, including a high-dimensional set of amenities.
+
+```{r}
+# Load preprocessed data from the previous script
+
+all_listings  <- readRDS("all_listings.rds")
+amenities_sparse <- readRDS("amenities_sparse.rds")
+
+# Make sure high_occupancy is available and in 0/1 format for lasso
+
+table(all_listings$high_occupancy, useNA = "ifany")
+
+y <- as.integer(all_listings$high_occupancy)  # 1 = TRUE (high occupancy), 0 = FALSE
+
+```
+
+We deliberately do not use occupancy_rate as a predictor because it is directly used to construct high_occupancy and would cause target leakage. Instead, we use listing, host and review information plus amenities.
+
+The goal is to build a booking model predicting whether an Airbnb listing achieves high occupancy (≥80%).
+
+Two models were evaluated:
+
+- Baseline Logistic Regression using structured listing and host features.
+
+- High-Dimensional Logistic LASSO incorporating 400 normalized amenity indicators.
+
+The dataset contained 72,051 listings across 4 cities (NY, LA, Dallas, Chicago).
+
+## 2. Train / Test Split
+
+To evaluate out-of-sample performance, we split the data into training and test sets.
+The models are fitted on the training set; all reported metrics (AUC, confusion matrix) are computed on the test set.
+
+```{r}
+n <- nrow(all_listings)
+test_frac <- 0.30
+test_idx  <- sample(seq_len(n), size = floor(test_frac * n))
+train_idx <- setdiff(seq_len(n), test_idx)
+
+length(train_idx); length(test_idx)
+
+```
+
+The test set contained 21,615 listings, with ~10% high occupancy, representing a moderately imbalanced classification task.
+
+Both models produced usable but moderate discriminative performance, typical for real-world occupancy prediction where demand, competition, and seasonality introduce substantial noise.
+
+## 3. Feature Construction
+
+# 3.1 Predictors for the logistic regression baseline
+
+For the baseline GLM we use a manageable number of predictors that are interpretable and not too high dimensional:
+
+- City and room type (categorical).
+
+- Log price and basic size indicators (bedrooms, bathrooms, beds, amenity count).
+
+- Review activity and review scores.
+
+- Host characteristics and some availability information.
+
+```{r}
+# Ensure city is a factor
+
+all_listings[, city := factor(city)]
+
+baseline_vars <- c(
+"city",
+"room_type",
+"log_price",
+"bedrooms",
+"bathrooms",
+"beds",
+"amenity_count",
+"has_reviews",
+"reviews_per_month",
+"review_scores_rating",
+"review_scores_accuracy",
+"review_scores_cleanliness",
+"review_scores_checkin",
+"review_scores_communication",
+"review_scores_location",
+"review_scores_value",
+"host_is_superhost",
+"host_identity_verified",
+"host_listings_count",
+"host_total_listings_count",
+"minimum_nights",
+"maximum_nights",
+"avg_available_price"
+)
+
+baseline_vars <- intersect(baseline_vars, names(all_listings))
+
+booking_dt <- all_listings[, c("high_occupancy", baseline_vars), with = FALSE]
+str(booking_dt)
+
+```
+
+# 3.2 Design matrix for the logistic LASSO (big-p)
+
+For the LASSO, we want a rich feature set including:
+
+- The same baseline predictors as above.
+
+- Plus the top-K normalized amenities encoded as a sparse matrix.
+
+We combine both into a single sparse design matrix X.
+
+```{r}
+# Sparse design matrix for the baseline predictors (no intercept: -1)
+
+X_baseline <- sparse.model.matrix(
+high_occupancy ~ city + room_type +
+log_price + bedrooms + bathrooms + beds +
+amenity_count + has_reviews + reviews_per_month +
+review_scores_rating + review_scores_accuracy +
+review_scores_cleanliness + review_scores_checkin +
+review_scores_communication + review_scores_location +
+review_scores_value +
+host_is_superhost + host_identity_verified +
+host_listings_count + host_total_listings_count +
+minimum_nights + maximum_nights +
+avg_available_price - 1,
+data = all_listings
+)
+
+dim(X_baseline)
+dim(amenities_sparse)
+
+# Combine into a single big sparse matrix
+
+X_lasso <- cbind(X_baseline, amenities_sparse)
+dim(X_lasso)
+
+```
+
+Now we create train and test matrices:
+
+```{r}
+X_train <- X_lasso[train_idx, ]
+X_test  <- X_lasso[test_idx, ]
+
+y_train <- y[train_idx]
+y_test  <- y[test_idx]
+
+table(y_train); table(y_test)
+
+```
+
+The baseline model achieved an AUC of 0.6466, indicating modest predictive power.
+
+Key determinants of high occupancy according to coefficient significance:
+
+- City effect: Listings in New York and Los Angeles were significantly more likely to achieve high occupancy than listings in Chicago.
+
+- Room type:
+
+  - Shared rooms strongly decreased the probability of high occupancy.
+
+  - Private rooms and hotel rooms had mixed but generally positive     effects.
+
+- Pricing:
+
+  - Higher maximum nights and higher average available price reduced occupancy likelihood.
+
+- Host effects:
+
+  - Being a superhost, having more total listings, and hosting experience increased occupancy probability.
+
+- Review effects:
+
+  - Having reviews (as opposed to zero reviews) increased occupancy probability.
+
+Conclusion: Traditional listing and host features already contain meaningful signal, but not enough to achieve high predictive accuracy.
+
+## 4. Logistic Regression (Baseline)
+
+# 4.1 Model specification
+
+Coefficients are estimated by maximum likelihood, which is equivalent to minimizing the binomial deviance (negative log-likelihood).
+
+```{r}
+booking_train <- booking_dt[train_idx]
+booking_test  <- booking_dt[test_idx]
+
+logit_fit <- glm(
+high_occupancy ~ .,
+data   = booking_train,
+family = binomial(link = "logit")
+)
+
+summary(logit_fit)
+
+```
+
+# 4.2 Predictions and evaluation (AUC)
+
+We obtain predicted probabilities on the test set and compute the ROC curve and AUC.
+
+```{r}
+# Predicted probabilities
+
+p_logit_test <- predict(logit_fit, newdata = booking_test, type = "response")
+
+# ROC & AUC
+
+roc_logit <- roc(response = booking_test$high_occupancy,
+predictor = p_logit_test)
+auc_logit <- as.numeric(auc(roc_logit))
+auc_logit
+
+plot(roc_logit, main = paste("Logistic Regression ROC (AUC =", round(auc_logit, 3), ")"))
+abline(a = 0, b = 1, lty = 2)
+
+```
+
+# 4.3 Classification rule and confusion matrix
+
+Using a 0.5 cutoff (Bayes rule with equal misclassification cost), we can compute a confusion matrix.
+If later we want to emphasize high occupancy, we can change the cutoff to reflect asymmetric costs.
+
+```{r}
+cutoff <- 0.5
+pred_class_logit <- ifelse(p_logit_test > cutoff, 1, 0)
+
+table(
+Predicted = pred_class_logit,
+Actual    = booking_test$high_occupancy
+)
+
+```
+The LASSO model achieved an improved AUC of 0.6603, outperforming the baseline by ~1.4 percentage points.
+
+LASSO selected 42 non-zero predictors out of 428 inputs.
+
+- This demonstrates strong feature sparsity, meaning most amenities do not contribute significantly when controlling for other factors.
+
+LASSO succeeded in:
+
+- Identifying the most informative amenities.
+
+- Filtering out redundant or noisy variables.
+
+- Producing a more interpretable and parsimonious model.
+
+## 5. Logistic LASSO (Regularized High-Dimensional Model)
+
+# 5.1 Motivation and objective function
+
+With hundreds of amenities, the number of potential predictors is very large.
+Fitting an unpenalized logistic regression would overfit and be numerically unstable.
+
+We choose λ using K-fold cross-validation, minimizing out-of-sample deviance.
+
+```{r}
+plot(
+  roc_logit,
+  main = "ROC Curve – Baseline Logistic Regression",
+  col = "#1f77b4",
+  lwd = 2
+)
+abline(a = 0, b = 1, lty = 2, col = "gray")
+
+```
+
+# 5.2 Fitting the LASSO path and cross-validation
+
+```{r}
+# Fit full LASSO path on training data
+
+lasso_fit <- gamlr(
+x = X_train,
+y = y_train,
+family = "binomial"
+)
+
+# Cross-validation to choose lambda
+
+cv_lasso <- cv.gamlr(
+x = X_train,
+y = y_train,
+family = "binomial"
+)
+
+# Plot CV curve: deviance vs log(lambda)
+
+plot(cv_lasso, main = "CV deviance for logistic LASSO")
+
+```
+
+cv.gamlr returns two popular choices of penalty:
+
+- lambda.min: penalty with minimum average out-of-sample deviance.
+
+- lambda.1se: largest penalty whose deviance is within one standard error of the minimum (more parsimonious, often preferred for interpretability).
+
+```{r}
+cv_lasso$lambda.min
+cv_lasso$lambda.1se
+
+plot(
+  roc_lasso,
+  main = paste0(
+    "ROC Curve – Logistic LASSO (AUC = ",
+    round(auc_lasso, 3), ")"
+  ),
+  col = "#d62728",
+  lwd = 2
+)
+abline(a = 0, b = 1, lty = 2, col = "gray")
+
+
+
+```
+
+# 5.3 Coefficients and selected amenities
+
+```{r}
+# Coefficients at the 1se lambda (more conservative)
+
+beta_lasso <- coef(cv_lasso, select = "1se")
+beta_lasso
+
+# Count how many predictors are actively used (non-zero)
+
+nonzero_idx <- which(beta_lasso != 0)
+length(nonzero_idx)
+
+# Show some of the non-zero coefficients (baseline + amenities)
+
+head(beta_lasso[nonzero_idx])
+
+```
+
+The non-zero coefficients tell us which amenities and listing features are most strongly associated with high occupancy, after controlling for all other predictors.
+
+# 5.4 Predictions and AUC on the test set
+
+```{r}
+# Predicciones seguras (vector)
+p_lasso_test <- drop(predict(cv_lasso, X_test, type = "response", select = "1se"))
+
+# Verifica longitudes
+stopifnot(length(p_lasso_test) == length(y_test))
+
+# Umbral óptimo
+best_t <- coords(roc_lasso, "best", ret = "threshold")[[1]]
+
+# Asegurar que es un número escalar
+best_t <- as.numeric(best_t)
+
+pred_class_lasso <- ifelse(p_lasso_test > best_t, 1, 0)
+
+table(
+  Predicted = pred_class_lasso,
+  Actual = y_test
+)
+
+
+```
+Baseline Logistic Regression
+
+- Predicted almost all listings as not high occupancy → low sensitivity.
+
+- This happens because logistic regression is conservative under class imbalance.
+
+#LASSO Model
+
+Confusion matrix shows:
+
+- Sensitivity ≈ 64% (ability to detect high-occupancy listings).
+
+- Specificity ≈ 59% (ability to detect low-occupancy listings).
+
+Interpretation:
+
+- The LASSO model is much better at identifying the minority class (high occupancy).
+
+- However, 0.5 may not be the optimal classification threshold if the business objective prioritizes catching high-occupancy properties (e.g., for pricing strategies or host recommendations).
+
+## 6. Model Comparison
+
+We summarize the out-of-sample performance of both models using AUC.
+Higher AUC indicates better ranking of listings from low to high booking probability, independent of the exact cutoff.
+
+```{r}
+data.frame(
+  Model = c("Baseline Logistic Regression", "High-Dimensional LASSO Logistic"),
+  AUC = c(auc_logit, auc_lasso)
+)
+
+model_comp <- data.frame(
+  Model = c(
+    "Baseline Logistic Regression",
+    "High-Dimensional Logistic LASSO"
+  ),
+  AUC = round(c(auc_logit, auc_lasso), 3)
+)
+
+knitr::kable(
+  model_comp,
+  caption = "Model Performance Comparison (AUC)",
+  align = "c"
+)
+
+
+```
+
+The High-Dimensional LASSO model is the superior approach, offering improved predictive accuracy and better handling of the rich amenity data.
+
+## 7. Insights About What Drives High Occupancy
+
+```{r}
+library(Matrix)
+library(dplyr)
+library(knitr)
+
+# Extraer coeficientes del LASSO usando lambda.1se (modelo más estable)
+lasso_coef <- coef(cv_lasso, select = "1se")
+lasso_coef <- as.matrix(lasso_coef)
+
+# Pasar a data frame y quedarnos con los coeficientes distintos de cero
+lasso_imp <- data.frame(
+  Variable = rownames(lasso_coef),
+  Coefficient = as.numeric(lasso_coef)
+) %>%
+  filter(Variable != "(Intercept)", Coefficient != 0) %>%
+  mutate(AbsCoef = abs(Coefficient)) %>%
+  arrange(desc(AbsCoef))
+
+# Mostrar las 15 variables más predictivas
+kable(
+  head(lasso_imp, 15),
+  digits = 4,
+  caption = "Most Predictive Variables – Logistic LASSO Model"
+)
+
+```
+Across models, the most important drivers consistently include:
+
+- City and geographic location.
+  Demand differs substantially across cities.
+
+- Room type.
+  Shared rooms are systematically less likely to reach high occupancy.
+
+- Pricing and availability structure.
+  Lower maximum nights and lower average prices correlate with higher   occupancy.
+
+- Host quality signals.
+  Superhosts and experienced hosts attract more bookings.
+
+- Reviews.
+  Listings without reviews are significantly less likely to achieve   high occupancy.
+
+- Only a small subset of amenities matters.
+  LASSO automatically eliminates most amenities as irrelevant.
+
+## 8. Overall Final Conclusion
+
+Both models deliver moderate predictive performance, reflecting the inherent complexity of occupancy behavior.
+
+The LASSO logistic model is the recommended choice:
+
+- Higher AUC (0.6603)
+
+- Better sensitivity
+
+- More robust with high-dimensional data
+
+- Produces a compact set of meaningful predictors
+
+Even though performance is not extremely high, the models provide actionable insights for Airbnb hosts, pricing analysts, and platform optimization teams.
